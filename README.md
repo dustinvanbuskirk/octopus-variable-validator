@@ -1,0 +1,189 @@
+Octopus Deploy Variable Validator
+A pre-flight validation script that runs early in a deployment process to detect missing or empty variables before they can cause a real deployment step to fail in a confusing way.
+
+Overview
+When a deployment fails because a Helm value, Kubernetes manifest, or script references a variable that isn't set, the error is often cryptic and surfaces deep in a step log. This script catches those problems at the start of the deployment by:
+
+Reading the deployment process snapshot attached to the current release
+Scanning every step for Octostache (#{VariableName}) references
+Comparing those references against the variable snapshot captured at release creation
+Failing the deployment immediately with a clear, actionable report
+
+
+How It Works
+Execution Flow
+Octopus Server
+     │
+     │  triggers deployment
+     ▼
+┌─────────────────────────────────┐
+│  Step 1: Run a Script (Python)  │  ◄── This script
+│  Worker / Kubernetes Agent      │
+└────────────────┬────────────────┘
+                 │
+    ┌────────────▼────────────┐
+    │  1. Context Discovery   │
+    │  Calamari substitutes   │
+    │  #{Octopus.*} tokens    │
+    │  before Python runs     │
+    └────────────┬────────────┘
+                 │
+    ┌────────────▼────────────┐
+    │  2. Fetch Artifacts     │
+    │  via Octopus REST API   │
+    │  • Deployment           │
+    │  • Release              │
+    │  • Process Snapshot     │
+    │  • Variable Snapshots   │
+    └────────────┬────────────┘
+                 │
+    ┌────────────▼────────────┐
+    │  3. Scan Process        │
+    │  Walk all steps/actions │
+    │  Extract #{VarName}     │
+    │  references             │
+    └────────────┬────────────┘
+                 │
+    ┌────────────▼────────────┐
+    │  4. Resolve Snapshot    │
+    │  Score each variable    │
+    │  against env/channel/   │
+    │  tenant scope           │
+    └────────────┬────────────┘
+                 │
+    ┌────────────▼────────────┐
+    │  5. Validate & Report   │
+    │  ERRORS:   missing vars │
+    │  WARNINGS: null/empty   │
+    └────────────┬────────────┘
+                 │
+         ┌───────┴────────┐
+         ▼                ▼
+     sys.exit(1)      sys.exit(0)
+     Deployment       Remaining
+     halted           steps run
+Variable Snapshot vs Live Variables
+A key detail: this script validates against the variable snapshot captured at release creation time, not the current live variable set. This is intentional — it's the same set of values Octopus will actually use when deploying that release, ensuring the validation reflects reality.
+Release Created                     Deployment Triggered
+──────────────────                  ─────────────────────────────────────
+Variables (live)    ──snapshot──►   ProjectVariableSetSnapshotId
+Library Var Sets    ──snapshot──►   LibraryVariableSetSnapshotIds[]
+Deployment Process  ──snapshot──►   ProjectDeploymentProcessSnapshotId
+                                              │
+                                    This script reads all three ──►  validates
+Variable Scope Resolution
+When multiple scoped values exist for the same variable name, the script applies the same priority ordering Octopus uses natively:
+Priority  Scope Match
+────────  ──────────────────────────────
+  5       Environment + Tenant
+  4       Environment + Channel
+  3       Tenant only
+  2       Channel only
+  1       Environment only
+  0       No scope (global default)
+ -1       Scoped to something else — skipped
+The highest-scoring match wins. This ensures the value tested is the one that will actually be used in the deployment.
+Why Octostache Tokens Are Split
+Calamari runs a variable substitution pass on the script file before Python executes. Any #{...} token that doesn't resolve causes a hard failure with exit code 100. The script handles this two ways:
+
+System variables (#{Octopus.Space.Id}, #{Octopus.Release.Id}, etc.) are written as literal tokens in the _CTX_ block. Calamari substitutes these before Python starts — they always resolve.
+The regex pattern that scans for #{VarName} references in process content is built at runtime by concatenating "#" + "{" so the token never exists literally in the source file.
+#{Octopus.Deployment.Tenant.Id} is intentionally excluded — this token only exists in tenanted deployments and causes a substitution error on untenanted ones.
+
+
+Prerequisites
+Octopus Variable: OCTOPUS_API_KEY
+The script authenticates to the Octopus REST API using a sensitive variable you must define. Add it as a sensitive project or library variable:
+NameValueTypeOCTOPUS_API_KEYAPI-xxxxxxxxxxxxxxxxxxxxSensitive
+The API key needs read access to the space — a service account with the built-in Deployment viewer role is sufficient.
+Worker Requirements
+RequirementNotesPython 3.10+Available on Octopus Hosted Ubuntu workers and most custom workersNetwork access to Octopus ServerRequired for REST API callsNo third-party packagesUses only Python stdlib (urllib, json, re, os, sys)
+
+Setup
+Step 1 — Add the Script Step
+In your deployment process, add a Run a Script step as early as possible (ideally the first step):
+
+Navigate to your project → Process → Add Step
+Choose Run a Script
+Set Script source to Inline source code
+Set Language to Python
+Paste the full script content
+Set the step to run on a Worker (not a deployment target)
+
+Step 2 — Configure Step Conditions
+Set the step's run condition so subsequent steps are skipped if validation fails:
+Run condition: Success
+This is the default — any downstream step set to "runs only when all previous steps succeeded" will be skipped automatically if validation exits non-zero.
+Step 3 — Set FAIL_ON_WARN (Optional)
+At the top of the script, toggle the behaviour for null/empty optional variables:
+python# ============================================================
+# CONFIGURATION
+# ============================================================
+FAIL_ON_WARN = False   # Change to True to fail on null/empty vars
+SettingBehaviourFalse (default)Null/empty variables produce warnings in the log but deployment continuesTrueAny null/empty variable (whether referenced or not) fails the deployment
+
+Step Detection
+The script recognizes the following step types and knows where to look for variable references in each:
+Step TypeProperties ScannedAll stepsAll action properties (generic scan)Octopus.HelmChartUpgradeAdditionalValueFiles, KeyValues, YamlValues, SetValues — parsed as JSON if possibleOctopus.Kubernetes.DeployRawYamlInline YAML contentOctopus.Kubernetes.KustomizeInline YAML contentOctopus.Kubernetes.DeployContainersContainer spec YAMLOctopus.ScriptScript body
+System variable references (#{Octopus.*}, #{Environment.*}, #{Release.*}, etc.) are automatically filtered out — only custom project/library variables are validated.
+
+Output
+Validation Passed
+────────────────────────────────────────────────────────────────────────
+  Summary
+────────────────────────────────────────────────────────────────────────
+  Referenced variables:  8
+  Snapshot variables:    24
+  Errors  (missing):     0
+  Warnings (null value): 0
+
+Validation PASSED.
+Validation Failed — Missing Variable
+────────────────────────────────────────────────────────────────────────
+  Validation results
+────────────────────────────────────────────────────────────────────────
+
+  ERRORS — Required variables missing from snapshot:
+    ✖ Database.ConnectionString  (referenced in: Deploy Database / Run Migration)
+    ✖ App.ImageTag               (referenced in: Deploy a Helm Chart / Deploy a Helm Chart)
+
+Validation FAILED — 2 required variable(s) are missing.
+Validation Warnings — Null Values
+  WARNINGS — Referenced variables with null/empty values:
+    ⚠ App.ReplicaCount  (referenced in: Deploy a Helm Chart / Deploy a Helm Chart)
+
+  WARNINGS — Optional variables with null/empty values (not referenced in process):
+    ⚠ Monitoring.AlertEmail
+
+Error vs Warning Classification
+Variable referenced in process?
+         │
+    ┌────┴────┐
+   YES        NO
+    │          │
+    ▼          ▼
+Exists in   Exists in
+snapshot?   snapshot?
+    │           │
+  ┌─┴──┐      ┌─┴──┐
+ NO   YES    NO   YES
+  │    │      │    │
+  ▼    ▼      ▼    ▼
+ERROR  Has   skip  Has
+       value?       value?
+        │             │
+      ┌─┴──┐        ┌─┴──┐
+     YES   NO      YES   NO
+      │    │        │    │
+      ▼    ▼        ▼    ▼
+     OK  WARN      OK  WARN
+                      (optional
+                       null)
+SituationSeverityFails deployment?Variable referenced in process, not in snapshotERRORAlwaysVariable referenced in process, exists but null/emptyWARNINGOnly if FAIL_ON_WARN = TrueVariable in snapshot but not referenced, null/emptyWARNINGOnly if FAIL_ON_WARN = TrueVariable in snapshot but not referenced, has valueNoneNever
+
+Limitations
+
+Tenant scope: Tenant-scoped variable overrides are not resolved — the Tenant.Id token is excluded due to Calamari substitution restrictions on untenanted deployments. Tenanted deployments will still validate the base variable set correctly.
+Dynamic variable names: Variables whose names are themselves composed from other variables (e.g. #{App.#{Env}.Setting}) cannot be statically detected.
+External secret references: Variables that reference external secret stores (e.g. HashiCorp Vault, AWS Secrets Manager) show as the reference string, not the resolved secret value.
+Package version variables: Variables injected from package feeds at deploy time are not included in the snapshot scan.
