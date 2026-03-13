@@ -1,30 +1,6 @@
 #!/usr/bin/env python3
-"""
-Octopus Deploy Variable Validator
-----------------------------------
-Intended to run as a "Run a Script" step (inline) early in a deployment process.
-Discovers all Octopus variable references across:
-  - Deployment process step properties and embedded scripts
-  - Helm values files / additional values
-  - Kubernetes manifest / Kustomize inline content
-
-Validates those references against the release variable snapshot and
-reports errors (missing required vars) and warnings (null optional vars).
-
-Octopus system variable tokens in the CONTEXT block below are intentionally
-substituted by Calamari before Python runs -- system vars always resolve so
-they will never trigger a substitution error.
-
-OCTOPUS_API_KEY must be a sensitive project or library variable in Octopus.
-
-NOTE: Octostache patterns used in the regex are constructed at runtime so
-that Calamari does not attempt to substitute them during preprocessing.
-"""
-
 # ============================================================================
 # CONFIGURATION
-# Set FAIL_ON_WARN to True to fail the step when optional variables are
-# null/empty, in addition to failing on missing required variables.
 # ============================================================================
 FAIL_ON_WARN = False
 # ============================================================================
@@ -34,15 +10,15 @@ FAIL_ON_WARN = False
 # System variables always resolve so these will never cause a substitution
 # error. OCTOPUS_API_KEY must be a sensitive project/library variable.
 # ============================================================================
-_CTX_SERVER        = "#{Octopus.Web.ServerUri}"
-_CTX_SPACE_ID      = "#{Octopus.Space.Id}"
-_CTX_DEPLOYMENT_ID = "#{Octopus.Deployment.Id}"
-_CTX_RELEASE_ID    = "#{Octopus.Release.Id}"
-_CTX_PROJECT_ID    = "#{Octopus.Project.Id}"
-_CTX_ENVIRONMENT_ID= "#{Octopus.Environment.Id}"
-_CTX_CHANNEL_ID    = "#{Octopus.Release.Channel.Id}"
-_CTX_TENANT_ID     = ""  # Optional — only present for tenanted deployments; leave empty rather than substituting
-_CTX_API_KEY       = "#{OCTOPUS_API_KEY}"
+_CTX_SERVER         = "#{Octopus.Web.ServerUri}"
+_CTX_SPACE_ID       = "#{Octopus.Space.Id}"
+_CTX_DEPLOYMENT_ID  = "#{Octopus.Deployment.Id}"
+_CTX_RELEASE_ID     = "#{Octopus.Release.Id}"
+_CTX_PROJECT_ID     = "#{Octopus.Project.Id}"
+_CTX_ENVIRONMENT_ID = "#{Octopus.Environment.Id}"
+_CTX_CHANNEL_ID     = "#{Octopus.Release.Channel.Id}"
+_CTX_TENANT_ID      = ""  # Optional — only present for tenanted deployments; leave empty rather than substituting
+_CTX_API_KEY        = "#{OCTOPUS_API_KEY}"
 # ============================================================================
 
 import json
@@ -81,7 +57,7 @@ class OctopusClient:
 
 
 # ---------------------------------------------------------------------------
-# Context validation -- values were substituted by Calamari above
+# Context validation
 # ---------------------------------------------------------------------------
 
 def build_context() -> dict:
@@ -96,7 +72,7 @@ def build_context() -> dict:
         "tenant_id":      _CTX_TENANT_ID,
         "api_key":        _CTX_API_KEY,
     }
-    missing = [k for k, v in ctx.items() if not v.strip() and k != "tenant_id"]
+    missing = [k for k, v in ctx.items() if isinstance(v, str) and not v.strip() and k != "tenant_id"]
     if missing:
         print(f"[ERROR] Context variables are empty after substitution: {', '.join(missing)}")
         print("        Ensure all required Octopus system variables are available.")
@@ -109,20 +85,16 @@ def build_context() -> dict:
 # Variable reference extraction
 # ---------------------------------------------------------------------------
 
-# Build the Octostache pattern at runtime so that Calamari's variable
-# substitution pass never sees a literal token in the script source.
-_OB = "#" + "{"   # opening brace token
-_CB = "}"         # closing brace token
+_OB = "#" + "{"
+_CB = "}"
 
 VAR_PATTERN = re.compile(re.escape(_OB) + r"([^" + re.escape(_CB) + r"]+)" + re.escape(_CB))
 SYSTEM_PREFIX = re.compile(r"^(Octopus|Environment|Project|Release|Deployment|Machine|Action|Step|Process|Package|Tenant|User|now|NowDateTimeExact)", re.IGNORECASE)
 
 def extract_var_names(text: str) -> set[str]:
-    """Extract Octostache variable references, stripping filters and skipping system vars."""
     refs = set()
     for m in VAR_PATTERN.finditer(text or ""):
         raw = m.group(1).strip()
-        # Strip filters: e.g. "Foo | ToLower" -> "Foo"
         name = raw.split("|")[0].strip()
         if name and not SYSTEM_PREFIX.match(name):
             refs.add(name)
@@ -130,7 +102,6 @@ def extract_var_names(text: str) -> set[str]:
 
 
 def extract_from_value(v: Any) -> set[str]:
-    """Recursively extract variable refs from any JSON value."""
     if isinstance(v, str):
         return extract_var_names(v)
     if isinstance(v, dict):
@@ -166,10 +137,6 @@ SCRIPT_STEP_TYPES = {
 
 
 def scan_process(process: dict) -> dict[str, set[str]]:
-    """
-    Walk all steps/actions in the deployment process and collect variable
-    references keyed by step name.
-    """
     refs: dict[str, set[str]] = {}
 
     steps = process.get("Steps") or process.get("steps") or []
@@ -183,11 +150,9 @@ def scan_process(process: dict) -> dict[str, set[str]]:
 
             found: set[str] = set()
 
-            # Scan all properties generically
             props = action.get("Properties") or action.get("properties") or {}
             found |= extract_from_value(props)
 
-            # Helm: dig into AdditionalValueFiles and ValuesKeyValues
             if action_type in HELM_STEP_TYPES:
                 for key in [
                     "Octopus.Action.Helm.AdditionalValueFiles",
@@ -202,7 +167,6 @@ def scan_process(process: dict) -> dict[str, set[str]]:
                     except (json.JSONDecodeError, TypeError):
                         found |= extract_var_names(raw)
 
-            # K8s / Kustomize: inline YAML content
             if action_type in K8S_STEP_TYPES:
                 for key in [
                     "Octopus.Action.KubernetesContainers.CustomResourceYaml",
@@ -213,7 +177,6 @@ def scan_process(process: dict) -> dict[str, set[str]]:
                 ]:
                     found |= extract_var_names(props.get(key, ""))
 
-            # Script steps
             if action_type in SCRIPT_STEP_TYPES:
                 found |= extract_var_names(props.get("Octopus.Action.Script.ScriptBody", ""))
 
@@ -229,19 +192,6 @@ def scan_process(process: dict) -> dict[str, set[str]]:
 
 def build_snapshot_index(snapshot_vars: list[dict], environment_id: str,
                           channel_id: str, tenant_id: str) -> dict[str, str | None]:
-    """
-    From a release variable snapshot, find the best-matching value for each
-    variable name given the current deployment scope.
-
-    Scope priority (higher = wins):
-      0: no scope
-      1: environment match
-      2: channel match
-      3: tenant match
-      4: environment + channel match
-      5: environment + tenant match
-    """
-
     def scope_score(var: dict) -> int:
         scope = var.get("Scope") or {}
         env_match  = environment_id in (scope.get("Environment") or [])
@@ -255,7 +205,7 @@ def build_snapshot_index(snapshot_vars: list[dict], environment_id: str,
         if env_match:                return 1
         if not any([scope.get("Environment"), scope.get("Channel"), scope.get("TenantTag")]):
             return 0
-        return -1  # scoped to something that doesn't match
+        return -1
 
     index: dict[str, tuple[int, str | None]] = {}
 
@@ -275,7 +225,39 @@ def build_snapshot_index(snapshot_vars: list[dict], environment_id: str,
 
 
 # ---------------------------------------------------------------------------
-# Main validation
+# Library variable set snapshot resolution
+# ---------------------------------------------------------------------------
+
+def resolve_library_variable_set_names(
+    client: OctopusClient,
+    snapshot_ids: list[str],
+) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for snap_id in snapshot_ids:
+        try:
+            snap = client.space(f"/variables/{snap_id}")
+            owner_id = snap.get("OwnerId", "")
+            if owner_id.startswith("LibraryVariableSets-"):
+                lvs = client.space(f"/libraryvariablesets/{owner_id}")
+                name = lvs.get("Name") or owner_id
+            else:
+                name = owner_id or snap_id
+            result[snap_id] = name
+        except RuntimeError as e:
+            print(f"  [WARN] Could not resolve name for snapshot {snap_id}: {e}")
+            result[snap_id] = snap_id
+    return result
+
+
+def validate_required_variable_sets(
+    attached_names: set[str],
+    required_names: list[str],
+) -> list[str]:
+    return [name for name in required_names if name not in attached_names]
+
+
+# ---------------------------------------------------------------------------
+# Main
 # ---------------------------------------------------------------------------
 
 RESET  = "\033[0m"
@@ -308,7 +290,7 @@ def main():
     print(f"  Channel:       {ctx['channel_id']}")
     print(f"  Tenant:        {ctx['tenant_id'] or '(untenanted)'}")
 
-    # ── 2. Fetch deployment → release → deployment process ──────────────────
+    # ── 2. Fetch deployment → release → process + variable snapshots ────────
     header("Fetching deployment artifacts")
 
     deployment = client.space(f"/deployments/{ctx['deployment_id']}")
@@ -336,11 +318,20 @@ def main():
         snapshot_vars.extend(pv_set.get("Variables") or [])
         print(f"  Project vars snapshot: {project_var_snapshot_id} ({len(snapshot_vars)} vars)")
 
-    for lib_id in (release.get("LibraryVariableSetSnapshotIds") or []):
-        lv_set = client.space(f"/variables/{lib_id}")
-        lib_vars = lv_set.get("Variables") or []
-        snapshot_vars.extend(lib_vars)
-        print(f"  Library vars snapshot: {lib_id} ({len(lib_vars)} vars)")
+    lib_snapshot_ids: list[str] = release.get("LibraryVariableSetSnapshotIds") or []
+    attached_lib_names: set[str] = set()
+
+    if lib_snapshot_ids:
+        print(f"\n  Resolving {len(lib_snapshot_ids)} library variable set snapshot(s)...")
+        snapshot_name_map = resolve_library_variable_set_names(client, lib_snapshot_ids)
+        for snap_id, name in snapshot_name_map.items():
+            lv_set = client.space(f"/variables/{snap_id}")
+            lib_vars = lv_set.get("Variables") or []
+            snapshot_vars.extend(lib_vars)
+            attached_lib_names.add(name)
+            print(f"    ✔ {name}  ({snap_id}, {len(lib_vars)} vars)")
+    else:
+        print("  No library variable set snapshots attached to this release.")
 
     if not snapshot_vars:
         print("[WARN] No variable snapshots found on this release.")
@@ -369,7 +360,33 @@ def main():
     )
     print(f"  Resolved {len(var_index)} unique variable names from snapshot.")
 
-    # ── 5. Validate ──────────────────────────────────────────────────────────
+    # ── 5. Resolve REQUIRED_VARIABLE_SETS from snapshot ──────────────────────
+    # Read directly from var_index so scope, env, and tenant resolution all
+    # apply for free. If the variable is not defined the check is skipped.
+    raw_sets = (var_index.get("REQUIRED_VARIABLE_SETS") or "").strip()
+    required_sets = [s.strip() for s in raw_sets.split(",") if s.strip()]
+    if required_sets:
+        print(f"\n  Required variable sets ({len(required_sets)}, from REQUIRED_VARIABLE_SETS):")
+        for name in required_sets:
+            print(f"    • {name}")
+    else:
+        print("\n  Required variable sets: (REQUIRED_VARIABLE_SETS not set, skipping check)")
+
+    # ── 6. Validate required library variable sets ───────────────────────────
+    if required_sets:
+        header("Validating required library variable sets")
+        missing_sets = validate_required_variable_sets(attached_lib_names, required_sets)
+        if missing_sets:
+            print(f"\n  {RED}{BOLD}ERRORS — Required library variable sets not attached to release:{RESET}")
+            for name in missing_sets:
+                print(f"    {RED}✖ {name}{RESET}")
+            print(f"\n{RED}{BOLD}Validation FAILED — {len(missing_sets)} required variable set(s) are missing from the release snapshot.{RESET}")
+            print(f"{RED}Attach the missing library variable set(s) to the project and re-create the release.{RESET}\n")
+            sys.exit(1)
+        else:
+            print(f"\n  {GREEN}✔ All {len(required_sets)} required variable set(s) are present.{RESET}")
+
+    # ── 7. Validate variable references ──────────────────────────────────────
     header("Validation results")
 
     errors:   list[tuple[str, str]] = []
@@ -386,6 +403,7 @@ def main():
     optional_nulls: list[str] = [
         name for name, value in sorted(var_index.items())
         if name not in all_referenced and (value is None or value == "")
+        and name != "REQUIRED_VARIABLE_SETS"
     ]
 
     if errors:
@@ -416,6 +434,7 @@ def main():
     warn_count = len(set(v for v, _ in warnings)) + len(optional_nulls)
     err_count  = len(set(v for v, _ in errors))
 
+    print(f"  Required variable sets: {GREEN}{len(required_sets)} configured, all present{RESET}" if required_sets else "  Required variable sets: (not configured)")
     print(f"  Referenced variables:  {len(all_referenced)}")
     print(f"  Snapshot variables:    {len(var_index)}")
     print(f"  Errors  (missing):     {RED if err_count  else GREEN}{err_count}{RESET}")

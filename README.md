@@ -9,9 +9,10 @@ A pre-flight validation script that runs early in a deployment process to detect
 When a deployment fails because a Helm value, Kubernetes manifest, or script references a variable that isn't set, the error is often cryptic and surfaces deep in a step log. This script catches those problems at the start of the deployment by:
 
 1. Reading the deployment process **snapshot** attached to the current release
-2. Scanning every step for Octostache (`#{VariableName}`) references
-3. Comparing those references against the **variable snapshot** captured at release creation
-4. Failing the deployment immediately with a clear, actionable report
+2. Optionally verifying that required **library variable sets** are attached to the release snapshot
+3. Scanning every step for Octostache (`#{VariableName}`) references
+4. Comparing those references against the **variable snapshot** captured at release creation
+5. Failing the deployment immediately with a clear, actionable report
 
 ---
 
@@ -46,21 +47,28 @@ Octopus Server
     └────────────┬────────────┘
                  │
     ┌────────────▼────────────┐
-    │  3. Scan Process        │
+    │  3. Validate Var Sets   │
+    │  Check REQUIRED_        │
+    │  VARIABLE_SETS are all  │
+    │  attached to release    │
+    └────────────┬────────────┘
+                 │
+    ┌────────────▼────────────┐
+    │  4. Scan Process        │
     │  Walk all steps/actions │
     │  Extract #{VarName}     │
     │  references             │
     └────────────┬────────────┘
                  │
     ┌────────────▼────────────┐
-    │  4. Resolve Snapshot    │
+    │  5. Resolve Snapshot    │
     │  Score each variable    │
     │  against env/channel/   │
     │  tenant scope           │
     └────────────┬────────────┘
                  │
     ┌────────────▼────────────┐
-    │  5. Validate & Report   │
+    │  6. Validate & Report   │
     │  ERRORS:   missing vars │
     │  WARNINGS: null/empty   │
     └────────────┬────────────┘
@@ -85,6 +93,8 @@ Deployment Process  ──snapshot──►   ProjectDeploymentProcessSnapshotId
                                               │
                                     This script reads all three ──►  validates
 ```
+
+This also means that if a required library variable set is added to the project *after* a release is created, that release's snapshot will not include it. **Re-create the release** to pick up the updated set of attached library variable sets.
 
 ### Variable Scope Resolution
 
@@ -164,9 +174,6 @@ This is the default — any downstream step set to "runs only when all previous 
 At the top of the script, toggle the behaviour for null/empty optional variables:
 
 ```python
-# ============================================================
-# CONFIGURATION
-# ============================================================
 FAIL_ON_WARN = False   # Change to True to fail on null/empty vars
 ```
 
@@ -174,6 +181,20 @@ FAIL_ON_WARN = False   # Change to True to fail on null/empty vars
 |---|---|
 | `False` (default) | Null/empty variables produce warnings in the log but deployment continues |
 | `True` | Any null/empty variable (whether referenced or not) fails the deployment |
+
+### Step 4 — Configure Required Variable Sets (Optional)
+
+To enforce that specific library variable sets are attached to the release snapshot, define the following Octopus variable on your project or in a library variable set:
+
+| Name | Value | Type |
+|---|---|---|
+| `REQUIRED_VARIABLE_SETS` | `Azure,GitHub` | Text |
+
+The value is a comma-separated list of library variable set **names** exactly as they appear in Octopus (case-sensitive). If the variable is not defined or is empty, the check is skipped entirely and variable validation proceeds as normal.
+
+Unlike the context variables in the `_CTX_` block, `REQUIRED_VARIABLE_SETS` is resolved directly from the release variable snapshot via the API after it has been fetched. This avoids Calamari token substitution entirely — Calamari throws a hard error on unresolved tokens, making substitution unusable for optional variables. It also means environment and tenant scoping work for free, so you can define different required sets per environment if needed.
+
+If any listed set is absent from the release snapshot, the deployment fails immediately with a message naming the missing sets. The fix is to attach the missing set to the project and re-create the release — the snapshot is taken at release creation time and cannot be updated retroactively.
 
 ---
 
@@ -202,12 +223,27 @@ System variable references (`#{Octopus.*}`, `#{Environment.*}`, `#{Release.*}`, 
 ────────────────────────────────────────────────────────────────────────
   Summary
 ────────────────────────────────────────────────────────────────────────
+  Required variable sets: 2 configured, all present
   Referenced variables:  8
   Snapshot variables:    24
   Errors  (missing):     0
   Warnings (null value): 0
 
 Validation PASSED.
+```
+
+### Validation Failed — Missing Variable Set
+
+```
+────────────────────────────────────────────────────────────────────────
+  Validating required library variable sets
+────────────────────────────────────────────────────────────────────────
+
+  ERRORS — Required library variable sets not attached to release:
+    ✖ Global.Secrets
+
+Validation FAILED — 1 required variable set(s) are missing from the release snapshot.
+Attach the missing library variable set(s) to the project and re-create the release.
 ```
 
 ### Validation Failed — Missing Variable
@@ -239,33 +275,42 @@ Validation FAILED — 2 required variable(s) are missing.
 ## Error vs Warning Classification
 
 ```
-Variable referenced in process?
+Required variable set missing?
          │
     ┌────┴────┐
    YES        NO
-    │          │
-    ▼          ▼
-Exists in   Exists in
-snapshot?   snapshot?
-    │           │
-  ┌─┴──┐      ┌─┴──┐
- NO   YES    NO   YES
-  │    │      │    │
-  ▼    ▼      ▼    ▼
-ERROR  Has   skip  Has
-       value?       value?
-        │             │
-      ┌─┴──┐        ┌─┴──┐
-     YES   NO      YES   NO
-      │    │        │    │
-      ▼    ▼        ▼    ▼
-     OK  WARN      OK  WARN
-                      (optional
-                       null)
+    │         │
+    ▼         │
+  ERROR       │
+  (always)    ▼
+         Variable referenced in process?
+                  │
+             ┌────┴────┐
+            YES        NO
+             │         │
+             ▼         ▼
+         Exists in   Exists in
+         snapshot?   snapshot?
+             │           │
+           ┌─┴──┐      ┌─┴──┐
+          NO   YES    NO   YES
+           │    │      │    │
+           ▼    ▼      ▼    ▼
+         ERROR  Has   skip  Has
+                value?       value?
+                 │             │
+               ┌─┴──┐        ┌─┴──┐
+              YES   NO      YES   NO
+               │    │        │    │
+               ▼    ▼        ▼    ▼
+              OK  WARN      OK  WARN
+                               (optional
+                                null)
 ```
 
 | Situation | Severity | Fails deployment? |
 |---|---|---|
+| Required library variable set not in snapshot | **ERROR** | Always |
 | Variable referenced in process, not in snapshot | **ERROR** | Always |
 | Variable referenced in process, exists but null/empty | **WARNING** | Only if `FAIL_ON_WARN = True` |
 | Variable in snapshot but not referenced, null/empty | **WARNING** | Only if `FAIL_ON_WARN = True` |
@@ -279,3 +324,4 @@ ERROR  Has   skip  Has
 - **Dynamic variable names**: Variables whose names are themselves composed from other variables (e.g. `#{App.#{Env}.Setting}`) cannot be statically detected.
 - **External secret references**: Variables that reference external secret stores (e.g. HashiCorp Vault, AWS Secrets Manager) show as the reference string, not the resolved secret value.
 - **Package version variables**: Variables injected from package feeds at deploy time are not included in the snapshot scan.
+- **Snapshot immutability**: Library variable set membership is snapshotted at release creation time. Adding a set to the project after release creation requires re-creating the release for the change to be reflected.
