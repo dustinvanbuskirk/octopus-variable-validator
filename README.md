@@ -134,7 +134,25 @@ The script authenticates to the Octopus REST API using a sensitive variable you 
 |---|---|---|
 | `OCTOPUS_API_KEY` | `API-xxxxxxxxxxxxxxxxxxxx` | Sensitive |
 
-The API key needs **read access** to the space — a service account with the built-in `Deployment viewer` role is sufficient.
+### Required API Permissions
+
+The service account backing the API key needs the following permissions in the target space:
+
+| Permission | Used for |
+|---|---|
+| `DeploymentView` | Fetching the current deployment record |
+| `ReleaseView` | Fetching the release and its snapshot IDs |
+| `ProcessView` | Reading the deployment process snapshot |
+| `VariableView` | Reading project variable snapshots |
+| `LibraryVariableSetView` | Reading library variable set snapshots |
+
+#### Assigning permissions
+
+The built-in **Project viewer** role covers `DeploymentView`, `ReleaseView`, `ProcessView`, and `VariableView` for the project, but does **not** include `LibraryVariableSetView`. If your release snapshots include library variable sets (the `REQUIRED_VARIABLE_SETS` check or general variable validation will fail with HTTP 403 if this is missing), use one of these approaches:
+
+- **Recommended — custom user role**: Create a custom role containing exactly the five permissions above and assign it to a team scoped to the relevant space. This follows least-privilege and avoids granting write access.
+- **Simpler — Project contributor**: The built-in **Project contributor** role includes all five permissions. It also grants some write permissions (variable edit, release create), so use it only if the extra access is acceptable in your environment.
+
 
 ### Worker Requirements
 
@@ -142,7 +160,16 @@ The API key needs **read access** to the space — a service account with the bu
 |---|---|
 | Python 3.10+ | Available on Octopus Hosted Ubuntu workers and most custom workers |
 | Network access to Octopus Server | Required for REST API calls |
-| No third-party packages | Uses only Python stdlib (`urllib`, `json`, `re`, `os`, `sys`) |
+| No third-party packages | Uses only Python stdlib (`urllib`, `json`, `re`, `os`, `ssl`, `sys`) |
+
+#### Custom PKI / internal TLS certificates
+
+If your Octopus Server uses a TLS certificate signed by an internal CA, set the `SSL_CERT_FILE` environment variable on the worker to the path of your CA bundle (PEM format). The script reads this variable at startup and loads it into the SSL context. Python's `urllib` does not pick up `SSL_CERT_FILE` automatically — the explicit load in the script is what makes it work.
+```
+SSL_CERT_FILE=/etc/ssl/certs/my-internal-ca.pem
+```
+
+Most worker images that ship custom CA roots already set this variable. If the script is failing with a certificate verification error, confirm the variable is set and points to a readable PEM file.
 
 ---
 
