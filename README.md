@@ -160,7 +160,16 @@ The built-in **Project viewer** role covers `DeploymentView`, `ReleaseView`, `Pr
 |---|---|
 | Python 3.10+ | Available on Octopus Hosted Ubuntu workers and most custom workers |
 | Network access to Octopus Server | Required for REST API calls |
-| No third-party packages | Uses only Python stdlib (`urllib`, `json`, `re`, `os`, `sys`) |
+| No third-party packages | Uses only Python stdlib (`urllib`, `json`, `re`, `os`, `ssl`, `sys`) |
+
+#### Custom PKI / internal TLS certificates
+
+If your Octopus Server uses a TLS certificate signed by an internal CA, set the `SSL_CERT_FILE` environment variable on the worker to the path of your CA bundle (PEM format). The script reads this variable at startup and loads it into the SSL context. Python's `urllib` does not pick up `SSL_CERT_FILE` automatically — the explicit load in the script is what makes it work.
+```
+SSL_CERT_FILE=/etc/ssl/certs/my-internal-ca.pem
+```
+
+Most worker images that ship custom CA roots already set this variable. If the script is failing with a certificate verification error, confirm the variable is set and points to a readable PEM file.
 
 ---
 

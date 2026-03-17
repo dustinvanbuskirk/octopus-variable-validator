@@ -24,6 +24,7 @@ _CTX_API_KEY        = "#{OCTOPUS_API_KEY}"
 import json
 import os
 import re
+import ssl
 import sys
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -40,11 +41,21 @@ class OctopusClient:
         self.api_key = api_key
         self.space_id = space_id
 
+        # Build an SSL context that honours the CA bundle pointed to by
+        # SSL_CERT_FILE (commonly set in worker images that ship a custom PKI
+        # root).  urllib does not read this variable automatically — we must
+        # load the file explicitly.  Falls back to the system default trust
+        # store when the variable is absent.
+        self._ssl_ctx = ssl.create_default_context()
+        cert_file = os.environ.get("SSL_CERT_FILE")
+        if cert_file:
+            self._ssl_ctx.load_verify_locations(cafile=cert_file)
+
     def get(self, path: str) -> Any:
         url = f"{self.server}{path}"
         req = Request(url, headers={"X-Octopus-ApiKey": self.api_key})
         try:
-            with urlopen(req, timeout=30) as resp:
+            with urlopen(req, timeout=30, context=self._ssl_ctx) as resp:
                 return json.loads(resp.read())
         except HTTPError as e:
             body = e.read().decode(errors="replace")
